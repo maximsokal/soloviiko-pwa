@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="uk" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Soloviiko Player</title>
+  <meta name="theme-color" content="#101418">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" href="./icons/icon-192.png">
+  <link rel="stylesheet" href="./css/app.css">
+</head>
+<body>
+  <header class="topbar">
+    <h1>Soloviiko Player</h1>
+    <button id="theme-toggle" class="ghost" type="button" aria-label="Тема">◐</button>
+  </header>
+
+  <main>
+    <section id="library-view">
+      <div class="toolbar">
+        <label class="btn primary">
+          Імпорт книги
+          <input id="file-input" type="file" accept=".m4b,.json,audio/mp4,application/json" multiple hidden>
+        </label>
+        <button id="install-btn" class="btn" type="button" hidden>Встановити</button>
+        <button id="direct-btn" class="btn" type="button">Відкрити напряму</button>
+        <input id="direct-input" type="file" accept=".m4b,audio/mp4" hidden>
+      </div>
+      <p id="storage-info" class="muted"></p>
+      <p id="import-status" class="muted" role="status"></p>
+      <ul id="book-list" class="book-list"></ul>
+      <p id="empty" class="muted">Бібліотека порожня.</p>
+    </section>
+
+    <section id="player-view" hidden>
+      <button id="back-btn" class="ghost" type="button">← Бібліотека</button>
+      <h2 id="book-title"></h2>
+      <p id="book-author" class="muted"></p>
+
+      <div class="player-card">
+        <div class="progress-row">
+          <span id="pos" class="mono">0:00</span>
+          <input id="seek" type="range" min="0" max="100" step="0.1" value="0" aria-label="Позиція">
+          <span id="dur" class="mono">0:00</span>
+        </div>
+        <div class="controls">
+          <button id="chapter-prev" class="btn" type="button" aria-label="Попередня глава">⏮</button>
+          <button id="back15" class="btn" type="button" aria-label="Назад 15 секунд">−15</button>
+          <button id="play" class="btn big" type="button" aria-label="Грати">▶</button>
+          <button id="fwd30" class="btn" type="button" aria-label="Вперед 30 секунд">+30</button>
+          <button id="chapter-next" class="btn" type="button" aria-label="Наступна глава">⏭</button>
+        </div>
+        <div class="controls wrap">
+          <label>Швидкість
+            <select id="rate">
+              <option value="0.75">0.75×</option>
+              <option value="1" selected>1×</option>
+              <option value="1.25">1.25×</option>
+              <option value="1.5">1.5×</option>
+              <option value="2">2×</option>
+            </select>
+          </label>
+          <label>Таймер сну
+            <select id="sleep">
+              <option value="0">Вимк.</option>
+              <option value="15">15 хв</option>
+              <option value="30">30 хв</option>
+              <option value="60">60 хв</option>
+            </select>
+          </label>
+        </div>
+        <p id="sleep-status" class="muted"></p>
+      </div>
+
+      <h3>Глави</h3>
+      <ol id="chapter-list" class="chapter-list"></ol>
+    </section>
+  </main>
+
+  <div id="toast" role="status" aria-live="polite"></div>
+
+  <script src="./vendor/sha256.js"></script>
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>
