@@ -19,6 +19,7 @@
     "js/opfs.js",
     "js/player.js",
     "js/progress.js",
+    "js/solobook.js",
     "manifest.webmanifest",
     "sw.js",
     "vendor/sha256.js"

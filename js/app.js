@@ -229,7 +229,10 @@ function scheduleRestore(restore, token, generation) {
 
 async function openBook(book) {
   const token = ++state.loadToken;
-  const file = await opfs.readBookFile(book.bookId, book.revision);
+  const chapterFiles = book.audioKind === 'chapters'
+    ? await opfs.readChapterFiles(book.bookId, book.revision, book.audioFiles)
+    : null;
+  const file = chapterFiles ? null : await opfs.readBookFile(book.bookId, book.revision);
   if (token !== state.loadToken) return;
   const chapters = book.chapters || [];
   // Read progress before loading audio: loadedmetadata can fire while the
@@ -241,7 +244,9 @@ async function openBook(book) {
   state.chapters = chapters;
   state.chapterIndex = -1;
   state.lastSaved = 0;
-  const generation = player.load(file, chapters);
+  const generation = chapterFiles
+    ? player.loadChapters(chapterFiles, chapters)
+    : player.load(file, chapters);
   showPlayer();
   ui.title.textContent = book.title;
   ui.author.textContent = book.author || '';

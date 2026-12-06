@@ -1,6 +1,6 @@
 /* Soloviiko Player service worker: app shell only. Never caches user books. */
 const CACHE_PREFIX = 'soloviiko-pwa-shell-';
-const VERSION = `${CACHE_PREFIX}v2`;
+const VERSION = `${CACHE_PREFIX}v4`;
 const SHELL = [
   './',
   './index.html',
@@ -10,6 +10,7 @@ const SHELL = [
   './js/db.js',
   './js/opfs.js',
   './js/import.js',
+  './js/solobook.js',
   './js/book-json.js',
   './js/hash.js',
   './js/m4b.js',

@@ -111,6 +111,19 @@ export async function readBookFile(bookId, revision, name = 'audio.m4b') {
   return handle.getFile();
 }
 
+export async function readChapterFiles(bookId, revision, audioFiles) {
+  if (!Array.isArray(audioFiles) || !audioFiles.length) throw new Error('Chapter audio list is invalid');
+  const dir = await getPath(['books', bookId, revision]);
+  const result = [];
+  for (const item of audioFiles) {
+    if (!item || typeof item.name !== 'string' || !/^\d{4,}\.mp3$/.test(item.name)) {
+      throw new Error('Chapter audio path is invalid');
+    }
+    result.push(await (await dir.getFileHandle(item.name)).getFile());
+  }
+  return result;
+}
+
 export async function getRevisionMeta(bookId, revision) {
   try {
     const dir = await getPath(['books', bookId, revision]);
@@ -122,7 +135,12 @@ export async function getRevisionMeta(bookId, revision) {
 
 export function chapterSignature(chapters) {
   return (chapters || [])
-    .map((chapter) => [chapter.chapterId, chapter.title, chapter.startSec, chapter.endSec].join('|'))
+    .map((chapter) => [
+      chapter.chapterId,
+      chapter.title,
+      chapter.startSec ?? chapter.start,
+      chapter.endSec ?? chapter.end
+    ].join('|'))
     .join('\n');
 }
 
@@ -215,6 +233,99 @@ export async function publishBook({
       if (await isEmpty(bookDir).catch(() => false)) {
         const books = await booksRoot().catch(() => null);
         if (books) await books.removeEntry(bookId, { recursive: true }).catch(() => {});
+      }
+      throw error;
+    }
+  });
+}
+
+export async function publishChapterBook({
+  bookId, revision, chapterFiles, bookJson, meta, identity,
+  onProgress, onPublished, onMeasure, signal
+}) {
+  return withLock(OPFS_LOCK, async () => {
+    const existing = await getRevisionMeta(bookId, revision);
+    if (existing) {
+      const expected = chapterFiles.map((item) => ({
+        name: item.name, size: item.file.size, sha256: item.sha256
+      }));
+      if (existing.audioKind === 'chapters'
+        && sameRevisionIdentity(existing, identity)
+        && JSON.stringify(existing.audioFiles) === JSON.stringify(expected)) {
+        const revisionDir = await getPath(['books', bookId, revision]);
+        let matches = true;
+        for (const item of expected) {
+          const handle = await revisionDir.getFileHandle(item.name).catch(() => null);
+          if (!handle) { matches = false; break; }
+          const file = await handle.getFile();
+          if (file.size !== item.size || await hashFile(file, { signal }) !== item.sha256) {
+            matches = false;
+            break;
+          }
+        }
+        if (matches) {
+          const reused = { ...existing, reused: true };
+          if (onPublished) await onPublished(reused);
+          return reused;
+        }
+      }
+      throw new Error(`Revision ${revision} is already imported with different content`);
+    }
+
+    const totalBytes = chapterFiles.reduce((sum, item) => sum + item.file.size, 0);
+    await ensureSpace(totalBytes);
+    const bookDir = await getPath(['books', bookId], true);
+    const stale = await bookDir.getDirectoryHandle(revision).catch(() => null);
+    if (stale) await bookDir.removeEntry(revision, { recursive: true });
+    const revDir = await subdir(bookDir, revision, true);
+    let completeWritten = false;
+    let progressBytes = 0;
+    try {
+      const audioFiles = [];
+      for (const item of chapterFiles) {
+        if (signal?.aborted) throw new DOMException('Import cancelled', 'AbortError');
+        const writeDigest = globalThis.sha256.create();
+        const handle = await revDir.getFileHandle(item.name, { create: true });
+        const writeStartedAt = performance.now();
+        await writeChunked(handle, item.file, {
+          signal,
+          onChunk: (chunk) => writeDigest.update(chunk),
+          onProgress: (done) => {
+            if (onProgress) onProgress(progressBytes + done, totalBytes);
+          }
+        });
+        reportMeasure(onMeasure, 'chapterWriteMs', writeStartedAt);
+        const written = await handle.getFile();
+        const writeSha = writeDigest.hex();
+        if (written.size !== item.file.size || writeSha !== item.sha256) {
+          throw new Error(`Chapter ${item.name} changed during import`);
+        }
+        const readbackStartedAt = performance.now();
+        const readSha = await hashFile(written, { signal });
+        reportMeasure(onMeasure, 'chapterReadbackHashMs', readbackStartedAt);
+        if (readSha !== writeSha) throw new Error(`Chapter ${item.name} failed readback verification`);
+        audioFiles.push({ name: item.name, size: written.size, sha256: readSha });
+        progressBytes += item.file.size;
+      }
+      if (bookJson) await writeJson(revDir, 'book.json', bookJson);
+      const complete = {
+        ...meta,
+        audioKind: 'chapters',
+        audioFiles,
+        size: totalBytes,
+        complete: true
+      };
+      await writeJson(revDir, 'complete.json', complete);
+      completeWritten = true;
+      if (onPublished) await onPublished(complete);
+      return complete;
+    } catch (error) {
+      if (!completeWritten) {
+        await bookDir.removeEntry(revision, { recursive: true }).catch(() => {});
+        if (await isEmpty(bookDir).catch(() => false)) {
+          const books = await booksRoot().catch(() => null);
+          if (books) await books.removeEntry(bookId, { recursive: true }).catch(() => {});
+        }
       }
       throw error;
     }
