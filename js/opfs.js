@@ -294,9 +294,24 @@ export async function cleanupIncomplete() {
   return withLock(OPFS_LOCK, cleanupIncompleteUnlocked, { ifAvailable: true });
 }
 
+async function sameLegacySidecar(sourceDir, targetDir, signal) {
+  const source = await sourceDir.getFileHandle('book.json').catch(() => null);
+  const target = await targetDir.getFileHandle('book.json').catch(() => null);
+  if (Boolean(source) !== Boolean(target)) return false;
+  if (!source) return true;
+  const [sourceFile, targetFile] = await Promise.all([source.getFile(), target.getFile()]);
+  if (sourceFile.size !== targetFile.size) return false;
+  const [sourceSha, targetSha] = await Promise.all([
+    hashFileHandle(source, { signal }),
+    hashFileHandle(target, { signal })
+  ]);
+  return sourceSha === targetSha;
+}
+
 // BOOK-PWA.0 stored books directly under the origin OPFS root. Migrate them
 // once, copying file by file and writing complete.json last. A legacy revision
-// is deleted only after the copy was verified; conflicts stay untouched.
+// is deleted only after its audio, metadata, and sidecar have been verified;
+// conflicts and incomplete legacy revisions stay untouched.
 export async function migrateLegacyRoot({ onStatus, signal } = {}) {
   return withLock(OPFS_LOCK, async () => {
     const root = await opfsRoot();
@@ -319,9 +334,30 @@ export async function migrateLegacyRoot({ onStatus, signal } = {}) {
         try {
           const existing = await getRevisionMeta(bookId, revision);
           const legacyAudio = await revHandle.getFileHandle('audio.m4b').catch(() => null);
-          const expected = complete.sha256 || (legacyAudio ? await hashFileHandle(legacyAudio, { signal }) : null);
+          if (!legacyAudio) {
+            conflicts.push(`${bookId}/${revision}: legacy audio is missing`);
+            continue;
+          }
+          const sourceSha = await hashFileHandle(legacyAudio, { signal });
+          if (complete.sha256 && complete.sha256.toLowerCase() !== sourceSha) {
+            conflicts.push(`${bookId}/${revision}: legacy audio does not match its saved hash`);
+            continue;
+          }
           if (existing) {
-            if (existing.sha256 && expected && existing.sha256 === expected) {
+            const targetRev = await getPath(['books', bookId, revision]);
+            const targetAudio = await targetRev.getFileHandle('audio.m4b').catch(() => null);
+            const targetSha = targetAudio ? await hashFileHandle(targetAudio, { signal }) : null;
+            const identityMatches = sameRevisionIdentity(existing, complete);
+            const sidecarMatches = await sameLegacySidecar(revHandle, targetRev, signal);
+            const sourceStillMatches = await hashFileHandle(legacyAudio, { signal }) === sourceSha;
+            if (targetSha === sourceSha
+              && (!existing.sha256 || existing.sha256.toLowerCase() === targetSha)
+              && identityMatches
+              && sidecarMatches
+              && sourceStillMatches) {
+              if (!existing.sha256) {
+                await writeJson(targetRev, 'complete.json', { ...existing, sha256: targetSha });
+              }
               await bookHandle.removeEntry(revision, { recursive: true });
             } else {
               conflicts.push(`${bookId}/${revision}`);
@@ -332,20 +368,28 @@ export async function migrateLegacyRoot({ onStatus, signal } = {}) {
           const stale = await targetBook.getDirectoryHandle(revision).catch(() => null);
           if (stale) await targetBook.removeEntry(revision, { recursive: true });
           const targetRev = await subdir(targetBook, revision, true);
+          let published = false;
           try {
             for await (const [name, handle] of revHandle.entries()) {
               if (name === 'complete.json' || handle.kind !== 'file') continue;
               await copyFile(handle, await targetRev.getFileHandle(name, { create: true }), { signal });
             }
-            if (legacyAudio) {
-              const copied = await hashFileHandle(await targetRev.getFileHandle('audio.m4b'), { signal });
-              if (expected && copied !== expected) throw new Error('хеш не збігається після копіювання');
+            const copiedAudio = await targetRev.getFileHandle('audio.m4b').catch(() => null);
+            if (!copiedAudio) throw new Error('аудіо не скопійовано');
+            const copiedSha = await hashFileHandle(copiedAudio, { signal });
+            if (copiedSha !== sourceSha) throw new Error('хеш не збігається після копіювання');
+            if (await hashFileHandle(legacyAudio, { signal }) !== sourceSha) {
+              throw new Error('legacy audio changed during migration');
             }
-            await writeJson(targetRev, 'complete.json', { ...complete, sha256: expected || complete.sha256 });
+            if (!await sameLegacySidecar(revHandle, targetRev, signal)) {
+              throw new Error('book.json does not match after copying');
+            }
+            await writeJson(targetRev, 'complete.json', { ...complete, sha256: sourceSha });
+            published = true;
             await bookHandle.removeEntry(revision, { recursive: true });
             migrated += 1;
           } catch (error) {
-            await targetBook.removeEntry(revision, { recursive: true }).catch(() => {});
+            if (!published) await targetBook.removeEntry(revision, { recursive: true }).catch(() => {});
             conflicts.push(`${bookId}/${revision}: ${error.message}`);
           }
         } catch (error) {
