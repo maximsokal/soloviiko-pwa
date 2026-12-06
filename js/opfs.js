@@ -308,6 +308,32 @@ async function sameLegacySidecar(sourceDir, targetDir, signal) {
   return sourceSha === targetSha;
 }
 
+function isValidLegacyComplete(meta, bookId, revision, audioSize) {
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return false;
+  if (meta.complete !== true || meta.bookId !== bookId || meta.revision !== revision) return false;
+  if (typeof meta.title !== 'string' || !Array.isArray(meta.chapters)) return false;
+  if (meta.author != null && typeof meta.author !== 'string') return false;
+  if (meta.schema != null && typeof meta.schema !== 'string') return false;
+  if (!Number.isSafeInteger(meta.size) || meta.size !== audioSize) return false;
+  if (!Number.isFinite(meta.durationSec) || meta.durationSec <= 0) return false;
+  const isSha256 = (value) => typeof value === 'string' && /^[0-9a-f]{64}$/i.test(value);
+  if (meta.sha256 != null && !isSha256(meta.sha256)) return false;
+  if (meta.sourceMetadataSha256 != null && !isSha256(meta.sourceMetadataSha256)) return false;
+  return meta.chapters.every((chapter) => {
+    if (!chapter || typeof chapter !== 'object' || Array.isArray(chapter)) return false;
+    if (typeof chapter.title !== 'string') return false;
+    if (chapter.chapterId != null && typeof chapter.chapterId !== 'string') return false;
+    if (chapter.id != null && typeof chapter.id !== 'string') return false;
+    const startSec = chapter.startSec ?? chapter.start;
+    const endSec = chapter.endSec ?? chapter.end;
+    return Number.isFinite(startSec)
+      && Number.isFinite(endSec)
+      && startSec >= 0
+      && endSec > startSec
+      && endSec <= meta.durationSec;
+  });
+}
+
 // BOOK-PWA.0 stored books directly under the origin OPFS root. Migrate them
 // once, copying file by file and writing complete.json last. A legacy revision
 // is deleted only after its audio, metadata, and sidecar have been verified;
@@ -338,6 +364,11 @@ export async function migrateLegacyRoot({ onStatus, signal } = {}) {
             conflicts.push(`${bookId}/${revision}: legacy audio is missing`);
             continue;
           }
+          const legacyAudioFile = await legacyAudio.getFile();
+          if (!isValidLegacyComplete(complete, bookId, revision, legacyAudioFile.size)) {
+            conflicts.push(`${bookId}/${revision}: legacy completion metadata is invalid`);
+            continue;
+          }
           const sourceSha = await hashFileHandle(legacyAudio, { signal });
           if (complete.sha256 && complete.sha256.toLowerCase() !== sourceSha) {
             conflicts.push(`${bookId}/${revision}: legacy audio does not match its saved hash`);
@@ -346,11 +377,15 @@ export async function migrateLegacyRoot({ onStatus, signal } = {}) {
           if (existing) {
             const targetRev = await getPath(['books', bookId, revision]);
             const targetAudio = await targetRev.getFileHandle('audio.m4b').catch(() => null);
+            const targetAudioFile = targetAudio ? await targetAudio.getFile() : null;
             const targetSha = targetAudio ? await hashFileHandle(targetAudio, { signal }) : null;
+            const targetMetaValid = Boolean(targetAudioFile)
+              && isValidLegacyComplete(existing, bookId, revision, targetAudioFile.size);
             const identityMatches = sameRevisionIdentity(existing, complete);
             const sidecarMatches = await sameLegacySidecar(revHandle, targetRev, signal);
             const sourceStillMatches = await hashFileHandle(legacyAudio, { signal }) === sourceSha;
-            if (targetSha === sourceSha
+            if (targetMetaValid
+              && targetSha === sourceSha
               && (!existing.sha256 || existing.sha256.toLowerCase() === targetSha)
               && identityMatches
               && sidecarMatches
