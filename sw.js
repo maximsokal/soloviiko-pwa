@@ -1,5 +1,6 @@
 /* Soloviiko Player service worker: app shell only. Never caches user books. */
-const VERSION = 'soloviiko-shell-v1';
+const CACHE_PREFIX = 'soloviiko-pwa-shell-';
+const VERSION = `${CACHE_PREFIX}v2`;
 const SHELL = [
   './',
   './index.html',
@@ -9,6 +10,8 @@ const SHELL = [
   './js/db.js',
   './js/opfs.js',
   './js/import.js',
+  './js/book-json.js',
+  './js/hash.js',
   './js/m4b.js',
   './js/chapters.js',
   './js/player.js',
@@ -19,14 +22,27 @@ const SHELL = [
   './icons/icon-512.png',
   './icons/icon-maskable-512.png'
 ];
+const SHELL_PATHS = new Set(SHELL.map((entry) => new URL(entry, self.location.href).pathname));
 
 self.addEventListener('install', (event) => {
-  event.waitUntil(caches.open(VERSION).then((cache) => cache.addAll(SHELL)));
+  event.waitUntil(
+    caches.open(VERSION)
+      .then((cache) => cache.addAll(SHELL))
+      .catch(async (error) => {
+        // Never leave a half-filled cache behind for this version.
+        await caches.delete(VERSION).catch(() => {});
+        throw error;
+      })
+  );
 });
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches.keys().then((keys) => Promise.all(keys.filter((k) => k !== VERSION).map((k) => caches.delete(k))))
+    caches.keys().then((keys) => Promise.all(
+      // Only stale caches owned by Soloviiko PWA; other apps on the same origin
+      // keep theirs.
+      keys.filter((key) => key.startsWith(CACHE_PREFIX) && key !== VERSION).map((key) => caches.delete(key))
+    ))
   );
 });
 
@@ -39,7 +55,8 @@ self.addEventListener('fetch', (event) => {
   if (request.method !== 'GET') return;
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
-  if (!url.pathname.startsWith(new URL('./', self.location).pathname)) return;
+  const scope = new URL('./', self.location).pathname;
+  if (!url.pathname.startsWith(scope)) return;
 
   if (request.mode === 'navigate') {
     event.respondWith(
@@ -47,6 +64,10 @@ self.addEventListener('fetch', (event) => {
     );
     return;
   }
+
+  // Cache only the declared shell. Books and anything else stay on the network
+  // path (and books are never fetched by the SW anyway).
+  if (!SHELL_PATHS.has(url.pathname)) return;
 
   event.respondWith(
     caches.match(request).then((hit) => {

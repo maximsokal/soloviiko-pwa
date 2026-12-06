@@ -3,8 +3,9 @@ import * as opfs from './opfs.js';
 import { importFiles } from './import.js';
 import { parseM4b } from './m4b.js';
 import { Player } from './player.js';
-import { assignChapterIds, chapterAt, clampToChapter } from './chapters.js';
-import { shouldSave, resolveRestore, clampPosition } from './progress.js';
+import { assignChapterIds, chapterAt, normalizeChapters } from './chapters.js';
+import { shouldSave, resolveRestore, makeProgressRecord } from './progress.js';
+import { hashFile } from './hash.js';
 import { setupMediaSession, updatePosition, setPlaybackState, clearMediaSession } from './media-session.js';
 
 const $ = (selector) => document.querySelector(selector);
@@ -19,6 +20,8 @@ const ui = {
   storage: $('#storage-info'),
   importStatus: $('#import-status'),
   bookList: $('#book-list'),
+  directList: $('#direct-list'),
+  directHeading: $('#direct-heading'),
   empty: $('#empty'),
   back: $('#back-btn'),
   title: $('#book-title'),
@@ -41,16 +44,19 @@ const ui = {
 
 const state = {
   books: [],
+  directBooks: [],
   current: null,
   chapters: [],
   chapterIndex: -1,
   lastSaved: 0,
   lastPositionState: 0,
-  directFile: null
+  directFile: null,
+  loadToken: 0
 };
 
 const player = new Player();
 let installPrompt = null;
+let persistenceAsked = false;
 
 function fmt(seconds) {
   const total = Math.max(0, Math.floor(seconds || 0));
@@ -69,43 +75,68 @@ function toast(message, error = false) {
 
 async function reconcile() {
   if (!navigator.storage || !navigator.storage.getDirectory) return;
-  const complete = await opfs.listCompleteBooks();
-  await db.reconcileOpfs(complete);
-  await opfs.cleanupTmp();
+  const migration = await opfs.migrateLegacyRoot({ onStatus: (text) => { ui.importStatus.textContent = text; } });
+  if (migration && migration.conflicts.length) {
+    toast(`Міграція сховища: ${migration.conflicts.length} конфлікт(ів) залишено без змін`, true);
+  }
+  ui.importStatus.textContent = '';
+  await opfs.reconcileCatalog((complete) => db.reconcileOpfs(complete));
+}
+
+function bookMetaText(book) {
+  const chapterCount = (book.chapters || []).length;
+  const revision = book.direct ? 'прямий доступ' : `ревізія ${book.revision}`;
+  return `${book.author || 'Без автора'} · ${chapterCount} глав · ${fmt(book.durationSec)} · ${revision}`;
+}
+
+function button(text, onClick) {
+  const node = document.createElement('button');
+  node.className = 'btn';
+  node.type = 'button';
+  node.textContent = text;
+  node.addEventListener('click', () => onClick().catch((error) => toast(error.message, true)));
+  return node;
+}
+
+function listItem(book, actions) {
+  const li = document.createElement('li');
+  const info = document.createElement('div');
+  const title = document.createElement('div');
+  title.className = 'title';
+  title.textContent = book.title;
+  const meta = document.createElement('div');
+  meta.className = 'meta';
+  meta.textContent = bookMetaText(book);
+  info.append(title, meta);
+  const controls = document.createElement('div');
+  controls.append(...actions);
+  li.append(info, controls);
+  return li;
 }
 
 async function refreshLibrary() {
-  const books = (await db.listBooks()).filter((book) => book.complete !== false);
-  books.sort((a, b) => (b.importedAt || 0) - (a.importedAt || 0));
-  state.books = books;
+  const all = (await db.listBooks()).filter((book) => book.complete !== false);
+  all.sort((a, b) => (b.importedAt || 0) - (a.importedAt || 0));
+  state.books = all.filter((book) => !book.direct);
+  state.directBooks = all.filter((book) => book.direct);
+
   ui.bookList.replaceChildren();
-  ui.empty.hidden = books.length > 0;
-  for (const book of books) {
-    const li = document.createElement('li');
-    const info = document.createElement('div');
-    const title = document.createElement('div');
-    title.className = 'title';
-    title.textContent = book.title;
-    const meta = document.createElement('div');
-    meta.className = 'meta';
-    const chapterCount = (book.chapters || []).length;
-    meta.textContent = `${book.author || 'Без автора'} · ${chapterCount} глав · ${fmt(book.durationSec)} · ревізія ${book.revision}`;
-    info.append(title, meta);
-    const actions = document.createElement('div');
-    const open = document.createElement('button');
-    open.className = 'btn';
-    open.type = 'button';
-    open.textContent = 'Відкрити';
-    open.addEventListener('click', () => openBook(book).catch((error) => toast(error.message, true)));
-    const remove = document.createElement('button');
-    remove.className = 'btn';
-    remove.type = 'button';
-    remove.textContent = 'Видалити';
-    remove.addEventListener('click', () => removeBook(book).catch((error) => toast(error.message, true)));
-    actions.append(open, remove);
-    li.append(info, actions);
-    ui.bookList.append(li);
+  for (const book of state.books) {
+    ui.bookList.append(listItem(book, [
+      button('Відкрити', () => openBook(book)),
+      button('Видалити ревізію', () => removeRevision(book)),
+      button('Видалити книгу повністю', () => removeBookCompletely(book))
+    ]));
   }
+  ui.directList.replaceChildren();
+  for (const book of state.directBooks) {
+    ui.directList.append(listItem(book, [
+      button('Відкрити', () => openDirect(book)),
+      button('Видалити', () => removeBookCompletely(book))
+    ]));
+  }
+  ui.directHeading.hidden = state.directBooks.length === 0;
+  ui.empty.hidden = all.length > 0;
 }
 
 async function updateStorageInfo() {
@@ -117,38 +148,105 @@ async function updateStorageInfo() {
   const used = ((estimate.usage || 0) / 1024 / 1024).toFixed(1);
   const quota = ((estimate.quota || 0) / 1024 / 1024).toFixed(0);
   const persisted = navigator.storage.persisted ? await navigator.storage.persisted() : false;
-  ui.storage.textContent = `Використано ${used} МБ із ${quota} МБ${persisted ? ' · постійне сховище' : ''}`;
+  ui.storage.textContent = `Використано ${used} МіБ із ${quota} МіБ${persisted ? ' · постійне сховище' : ''}`;
 }
 
-async function removeBook(book) {
-  if (!confirm(`Видалити «${book.title}»? Прогрес буде втрачено.`)) return;
-  await opfs.removeBook(book.bookId, book.revision);
-  await db.deleteBook(book.bookId, book.revision);
-  await db.deleteProgressForBook(book.bookId);
-  await db.deleteHandle(book.bookId);
+// Asked once, in a user-visible context (after a successful import). A refusal
+// never blocks importing or playback; it only changes the warning text.
+async function ensurePersistence() {
+  if (persistenceAsked || !navigator.storage || !navigator.storage.persist) return;
+  persistenceAsked = true;
+  try {
+    if (await navigator.storage.persisted()) return;
+    const granted = await navigator.storage.persist();
+    toast(
+      granted
+        ? 'Сховище захищене від автоматичного очищення'
+        : 'Браузер не надав постійне сховище: дані можуть бути очищені. Ручне очищення даних сайту все одно видалить їх.',
+      !granted
+    );
+  } catch {
+    // Persistence is best effort.
+  }
+}
+
+async function removeRevision(book) {
+  if (!confirm(`Видалити ревізію ${book.revision} книги «${book.title}»? Інші ревізії, прогрес і доступ до файлу залишаться.`)) return;
+  await opfs.removeBook(book.bookId, book.revision, {
+    onRemoved: async () => {
+      await db.deleteBook(book.bookId, book.revision);
+      await db.deleteProgressForRevision(book.bookId, book.revision);
+      const remaining = (await db.listBooks()).filter((entry) => entry.bookId === book.bookId);
+      if (!remaining.length) {
+        await db.deleteProgressForBook(book.bookId);
+        await db.deleteHandle(book.bookId);
+      }
+    }
+  });
+  if (state.current && state.current.bookId === book.bookId && state.current.revision === book.revision) showLibrary();
   await refreshLibrary();
   await updateStorageInfo();
 }
 
+async function removeBookCompletely(book) {
+  const label = book.direct ? `доступ до файлу «${book.title}»` : `всі ревізії книги «${book.title}», прогрес і доступ до файлу`;
+  if (!confirm(`Видалити повністю: ${label}?`)) return;
+  if (book.direct) {
+    await db.deleteBook(book.bookId, book.revision);
+    await db.deleteProgressForBook(book.bookId);
+    await db.deleteHandle(book.bookId);
+  } else {
+    await opfs.removeAllBookRevisions(book.bookId, {
+      onRemoved: async () => {
+        const entries = (await db.listBooks()).filter((entry) => entry.bookId === book.bookId && !entry.direct);
+        for (const entry of entries) await db.deleteBook(book.bookId, entry.revision);
+        await db.deleteProgressForBook(book.bookId);
+        await db.deleteHandle(book.bookId);
+      }
+    });
+  }
+  if (state.current && state.current.bookId === book.bookId) showLibrary();
+  await refreshLibrary();
+  await updateStorageInfo();
+}
+
+function applyRestore(restore, token, generation) {
+  if (!restore || token !== state.loadToken || generation !== player.generation) return;
+  player.seekTo(restore.positionSec);
+  if (!restore.revisionMatched) toast('Позицію відновлено з іншої ревізії; зміст або озвучення могли змінитися.', true);
+  else if (restore.mode === 'fraction') toast('Позицію відновлено за часткою глави');
+  else if (restore.mode === 'absolute') toast('Позицію відновлено за абсолютним часом зі старого запису');
+  else toast(`Продовжено з ${fmt(restore.positionSec)}`);
+}
+
+function scheduleRestore(restore, token, generation) {
+  if (!restore) return;
+  const audio = player.audio;
+  const apply = () => applyRestore(restore, token, generation);
+  if (audio.readyState >= 1) apply();
+  else audio.addEventListener('loadedmetadata', apply, { once: true });
+}
+
 async function openBook(book) {
+  const token = ++state.loadToken;
   const file = await opfs.readBookFile(book.bookId, book.revision);
+  if (token !== state.loadToken) return;
+  const chapters = book.chapters || [];
+  // Read progress before loading audio: loadedmetadata can fire while the
+  // IndexedDB read is still pending, and a late listener would miss it.
+  const progressList = await db.listProgressForBook(book.bookId);
+  if (token !== state.loadToken) return;
+  const restore = resolveRestore(progressList, chapters, book.revision);
   state.current = book;
-  state.chapters = book.chapters || [];
+  state.chapters = chapters;
   state.chapterIndex = -1;
   state.lastSaved = 0;
-  player.load(file, state.chapters);
+  const generation = player.load(file, chapters);
   showPlayer();
   ui.title.textContent = book.title;
   ui.author.textContent = book.author || '';
   renderChapters();
-  const progressList = await db.listProgressForBook(book.bookId);
-  const restore = resolveRestore(progressList, state.chapters, book.revision);
-  if (restore) {
-    player.audio.addEventListener('loadedmetadata', () => {
-      player.seekTo(restore.positionSec);
-      toast(`Продовжено з ${fmt(restore.positionSec)}`);
-    }, { once: true });
-  }
+  scheduleRestore(restore, token, generation);
   setupMediaSession({
     title: book.title,
     artist: book.author,
@@ -162,40 +260,94 @@ async function openBook(book) {
   });
 }
 
-async function playDirect(file, handle) {
-  const parsed = await parseM4b(file);
-  const chapters = assignChapterIds(parsed.chapters);
-  const bookId = `direct:${file.name}:${file.size}`;
-  const book = {
-    bookId, revision: '0', title: parsed.title || file.name.replace(/\.m4b$/i, ''),
-    author: parsed.artist || '', chapters, durationSec: parsed.durationSec, direct: true
-  };
-  state.current = book;
-  state.directFile = file;
-  state.chapters = chapters;
-  state.chapterIndex = -1;
-  player.load(file, chapters);
-  showPlayer();
-  ui.title.textContent = book.title;
-  ui.author.textContent = book.author || '';
-  renderChapters();
-  if (handle) await db.putHandle(bookId, handle);
-  const progressList = await db.listProgressForBook(bookId);
-  const restore = resolveRestore(progressList, chapters, '0');
-  if (restore) {
-    player.audio.addEventListener('loadedmetadata', () => player.seekTo(restore.positionSec), { once: true });
+async function playDirect(file, handle, { expectedBookId, loadToken } = {}) {
+  const token = loadToken ?? ++state.loadToken;
+  ui.importStatus.textContent = 'Перевірка файлу…';
+  try {
+    const parsed = await parseM4b(file);
+    if (token !== state.loadToken) return;
+    const sha256 = await hashFile(file);
+    if (token !== state.loadToken) return;
+    const bookId = `direct:${sha256}`;
+    if (expectedBookId && expectedBookId !== bookId) {
+      toast('Файл змінено: відкрито як іншу книгу. Прогрес попередньої книги збережено.', true);
+    }
+    let chapters = normalizeChapters(parsed.chapters, parsed.durationSec);
+    if (!chapters.length) chapters = [{ title: parsed.title || file.name, startSec: 0, endSec: Math.max(parsed.durationSec, 0.001) }];
+    chapters = assignChapterIds(chapters);
+    const book = {
+      bookId,
+      revision: '0',
+      title: parsed.title || file.name.replace(/\.m4b$/i, ''),
+      author: parsed.artist || '',
+      chapters,
+      durationSec: parsed.durationSec,
+      size: file.size,
+      sha256,
+      direct: true,
+      complete: true,
+      importedAt: Date.now()
+    };
+    const progressList = await db.listProgressForBook(bookId);
+    if (token !== state.loadToken) return;
+    const restore = resolveRestore(progressList, chapters, '0');
+    state.current = book;
+    state.directFile = file;
+    state.chapters = chapters;
+    state.chapterIndex = -1;
+    state.lastSaved = 0;
+    const generation = player.load(file, chapters);
+    showPlayer();
+    ui.title.textContent = book.title;
+    ui.author.textContent = book.author || '';
+    renderChapters();
+    await db.putBook(book);
+    if (token !== state.loadToken) return;
+    if (handle) await db.putHandle(bookId, handle);
+    if (token !== state.loadToken) return;
+    scheduleRestore(restore, token, generation);
+    setupMediaSession({
+      title: book.title,
+      artist: book.author,
+      onPlay: () => player.play(),
+      onPause: () => player.pause(),
+      onSeekBackward: () => player.seekBy(-15),
+      onSeekForward: () => player.seekBy(30),
+      onSeekTo: (details) => player.seekTo(details.seekTime),
+      onPrev: () => goChapter(-1),
+      onNext: () => goChapter(1)
+    });
+  } finally {
+    if (token === state.loadToken) ui.importStatus.textContent = '';
   }
-  setupMediaSession({
-    title: book.title,
-    artist: book.author,
-    onPlay: () => player.play(),
-    onPause: () => player.pause(),
-    onSeekBackward: () => player.seekBy(-15),
-    onSeekForward: () => player.seekBy(30),
-    onSeekTo: (details) => player.seekTo(details.seekTime),
-    onPrev: () => goChapter(-1),
-    onNext: () => goChapter(1)
-  });
+}
+
+async function openDirect(book) {
+  const token = ++state.loadToken;
+  const record = await db.getHandle(book.bookId);
+  if (token !== state.loadToken) return;
+  if (!record || !record.handle) {
+    toast('Файл недоступний: виберіть книгу повторно. Прогрес збережено.', true);
+    return;
+  }
+  const handle = record.handle;
+  let permission = handle.queryPermission ? await handle.queryPermission({ mode: 'read' }) : 'granted';
+  if (token !== state.loadToken) return;
+  if (permission !== 'granted' && handle.requestPermission) {
+    permission = await handle.requestPermission({ mode: 'read' });
+  }
+  if (token !== state.loadToken) return;
+  if (permission !== 'granted') {
+    toast('Немає дозволу на файл. Прогрес збережено.', true);
+    return;
+  }
+  try {
+    const file = await handle.getFile();
+    if (token !== state.loadToken) return;
+    await playDirect(file, handle, { expectedBookId: book.bookId, loadToken: token });
+  } catch {
+    toast('Файл переміщено, змінено або видалено. Прогрес збережено; виберіть книгу повторно.', true);
+  }
 }
 
 function showPlayer() {
@@ -204,10 +356,12 @@ function showPlayer() {
 }
 
 function showLibrary() {
+  state.loadToken += 1;
   player.unload();
   clearMediaSession();
   state.current = null;
   state.chapters = [];
+  state.chapterIndex = -1;
   ui.player.hidden = true;
   ui.library.hidden = false;
   refreshLibrary().catch(() => {});
@@ -255,15 +409,15 @@ async function saveProgress(force = false) {
   const index = chapterAt(player.currentTime, state.chapters);
   const chapter = state.chapters[index];
   if (!chapter) return;
-  await db.putProgress({
+  await db.putProgress(makeProgressRecord({
     bookId: state.current.bookId,
     revision: state.current.revision,
-    chapterId: chapter.chapterId,
+    chapter,
     chapterIndex: index,
     positionSec: player.currentTime,
-    durationSec: player.duration,
-    updatedAt: now
-  });
+    bookDurationSec: player.duration,
+    now
+  }));
 }
 
 function onTime() {
@@ -291,13 +445,17 @@ function bindUi() {
     try {
       const meta = await importFiles(files, {
         onStatus: (text) => { ui.importStatus.textContent = text; },
-        onProgress: (done, total) => { ui.importStatus.textContent = `Запис ${Math.round((done / total) * 100)}%`; }
+        onProgress: (done, total) => { ui.importStatus.textContent = `Запис ${Math.round((done / total) * 100)}%`; },
+        onMeasure: (name, durationMs) => {
+          if (typeof window.__soloviiko?.onMeasure === 'function') window.__soloviiko.onMeasure(name, durationMs);
+        },
+        onPublished: (book) => db.putBook(book)
       });
-      await db.putBook(meta);
       ui.importStatus.textContent = `Імпортовано: ${meta.title}`;
       ui.fileInput.value = '';
       await refreshLibrary();
       await updateStorageInfo();
+      await ensurePersistence();
     } catch (error) {
       ui.importStatus.textContent = '';
       toast(error.message, true);
@@ -305,17 +463,21 @@ function bindUi() {
   });
 
   ui.directBtn.addEventListener('click', async () => {
+    const token = ++state.loadToken;
     try {
       if (window.showOpenFilePicker) {
         const [handle] = await window.showOpenFilePicker({
           types: [{ description: 'M4B', accept: { 'audio/mp4': ['.m4b'] } }]
         });
+        if (token !== state.loadToken) return;
         if (!handle) return;
         if (handle.requestPermission) {
           const permission = await handle.requestPermission({ mode: 'read' });
+          if (token !== state.loadToken) return;
           if (permission !== 'granted') throw new Error('Доступ до файлу не надано');
         }
-        await playDirect(await handle.getFile(), handle);
+        const file = await handle.getFile();
+        if (token === state.loadToken) await playDirect(file, handle, { loadToken: token });
       } else {
         ui.directInput.click();
       }
@@ -328,7 +490,7 @@ function bindUi() {
     const file = ui.directInput.files[0];
     if (!file) return;
     try {
-      await playDirect(file, null);
+      await playDirect(file, null, { loadToken: ++state.loadToken });
     } catch (error) {
       toast(error.message, true);
     }
@@ -436,7 +598,7 @@ async function init() {
   await updateStorageInfo().catch(() => {});
   registerServiceWorker();
   if (new URLSearchParams(location.search).has('test')) {
-    window.__soloviiko = { player, state, db, opfs };
+    window.__soloviiko = { player, state, db, opfs, importFiles, hashFile };
   }
 }
 

@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "files": [
+    ".soloviiko-pwa-managed.json",
+    "README.md",
+    "css/app.css",
+    "icons/icon-192.png",
+    "icons/icon-512.png",
+    "icons/icon-maskable-512.png",
+    "index.html",
+    "js/app.js",
+    "js/book-json.js",
+    "js/chapters.js",
+    "js/db.js",
+    "js/hash.js",
+    "js/import.js",
+    "js/m4b.js",
+    "js/media-session.js",
+    "js/opfs.js",
+    "js/player.js",
+    "js/progress.js",
+    "manifest.webmanifest",
+    "sw.js",
+    "vendor/sha256.js"
+  ]
+}

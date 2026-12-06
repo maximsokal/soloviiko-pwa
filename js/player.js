@@ -1,18 +1,28 @@
 export class Player {
   constructor() {
-    this.audio = new Audio();
-    this.audio.preload = 'metadata';
     this.url = null;
     this.chapters = [];
     this._sleepTimer = null;
     this._sleepInterval = null;
     this._listeners = new Map();
-    this.audio.addEventListener('timeupdate', () => this._emit('time'));
-    this.audio.addEventListener('play', () => this._emit('state'));
-    this.audio.addEventListener('pause', () => this._emit('state'));
-    this.audio.addEventListener('ended', () => this._emit('ended'));
-    this.audio.addEventListener('loadedmetadata', () => this._emit('loaded'));
-    this.audio.addEventListener('error', () => this._emit('error', { error: this.audio.error }));
+    this.generation = 0;
+    this.audio = this._createAudio();
+  }
+
+  _createAudio() {
+    const audio = new Audio();
+    const generation = this.generation;
+    audio.preload = 'metadata';
+    const active = () => this.audio === audio && this.generation === generation;
+    audio.addEventListener('timeupdate', () => { if (active()) this._emit('time'); });
+    audio.addEventListener('play', () => { if (active()) this._emit('state'); });
+    audio.addEventListener('pause', () => { if (active()) this._emit('state'); });
+    audio.addEventListener('ended', () => { if (active()) this._emit('ended'); });
+    audio.addEventListener('loadedmetadata', () => { if (active()) this._emit('loaded'); });
+    audio.addEventListener('error', () => {
+      if (active()) this._emit('error', { error: audio.error });
+    });
+    return audio;
   }
 
   on(type, handler) {
@@ -28,12 +38,15 @@ export class Player {
   load(file, chapters) {
     this.unload();
     this.chapters = chapters || [];
+    this.audio = this._createAudio();
     this.url = URL.createObjectURL(file);
     this.audio.src = this.url;
     this.audio.load();
+    return this.generation;
   }
 
   unload() {
+    this.generation += 1;
     this.cancelSleepTimer();
     this.audio.pause();
     if (this.url) URL.revokeObjectURL(this.url);

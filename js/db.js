@@ -36,7 +36,7 @@ async function request(storeName, mode, fn) {
       reject(error);
       return;
     }
-    tx.oncomplete = () => resolve(result && result.__value !== undefined ? result.__value : result);
+    tx.oncomplete = () => resolve(result && typeof result === 'object' && '__value' in result ? result.__value : result);
     tx.onerror = () => reject(tx.error);
     tx.onabort = () => reject(tx.error || new Error('Транзакція скасована'));
   });
@@ -81,6 +81,19 @@ export function listProgressForBook(bookId) {
   return request('progress', 'readonly', (store) => wrap(store.index('byBook').getAll(bookId)));
 }
 
+export function deleteProgressForRevision(bookId, revision) {
+  return request('progress', 'readwrite', (store) => {
+    const index = store.index('byBook');
+    const cursorRequest = index.openCursor(bookId);
+    cursorRequest.onsuccess = () => {
+      const cursor = cursorRequest.result;
+      if (!cursor) return;
+      if (cursor.value.revision === revision) cursor.delete();
+      cursor.continue();
+    };
+  });
+}
+
 export function deleteProgressForBook(bookId) {
   return request('progress', 'readwrite', (store) => {
     const index = store.index('byBook');
@@ -118,7 +131,8 @@ export function deleteHandle(bookId) {
 // Reconciles the OPFS book directories with the IndexedDB catalog.
 // completeBooks: metadata read from every complete.json (see opfs.listCompleteBooks).
 export async function reconcileOpfs(completeBooks) {
-  const catalog = await listBooks();
+  const all = await listBooks();
+  const catalog = all.filter((book) => !book.direct);
   const byKey = new Map(catalog.map((book) => [book.key, book]));
   const completeKeys = new Set(completeBooks.map((book) => bookKey(book.bookId, book.revision)));
   const added = [];

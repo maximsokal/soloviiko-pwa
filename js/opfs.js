@@ -1,4 +1,16 @@
 const CHUNK = 4 * 1024 * 1024;
+import { hashFile } from './hash.js';
+
+// All Soloviiko PWA data lives under this OPFS root. GitHub Pages projects of
+// the same user share one origin, so generic roots like "books" would collide.
+export const APP_ROOT = 'soloviiko-pwa';
+export const OPFS_LOCK = 'soloviiko-opfs';
+const LEGACY_ROOTS = ['books', 'tmp'];
+
+function reportMeasure(onMeasure, name, startedAt) {
+  if (!onMeasure) return;
+  try { onMeasure(name, performance.now() - startedAt); } catch { /* optional diagnostics */ }
+}
 
 function opfsRoot() {
   if (!navigator.storage || !navigator.storage.getDirectory) {
@@ -11,8 +23,20 @@ async function subdir(parent, name, create = false) {
   return parent.getDirectoryHandle(name, { create });
 }
 
+export async function appRoot(create = false) {
+  return subdir(await opfsRoot(), APP_ROOT, create);
+}
+
+export async function booksRoot(create = false) {
+  return subdir(await appRoot(create), 'books', create);
+}
+
+async function tmpRoot(create = false) {
+  return subdir(await appRoot(create), 'tmp', create);
+}
+
 async function getPath(parts, create = false) {
-  let dir = await opfsRoot();
+  let dir = await appRoot(create);
   for (const part of parts) dir = await subdir(dir, part, create);
   return dir;
 }
@@ -28,6 +52,32 @@ async function writeJson(dir, name, value) {
   const writable = await handle.createWritable();
   await writable.write(JSON.stringify(value));
   await writable.close();
+}
+
+async function isEmpty(dir) {
+  for await (const _ of dir.entries()) return false;
+  return true;
+}
+
+// Every mutation must run under a cross-window lock. Best-effort startup work
+// can request ifAvailable and skip when another window owns the lock.
+export async function withLock(name, callback, { ifAvailable = false } = {}) {
+  if (!navigator.locks || !navigator.locks.request) {
+    if (ifAvailable) return undefined;
+    throw new Error('Web Locks API потрібен для безпечної зміни сховища');
+  }
+  let ran = false;
+  let result;
+  await navigator.locks.request(name, { ifAvailable }, async (lock) => {
+    if (ifAvailable && !lock) return;
+    ran = true;
+    result = await callback(lock);
+  });
+  return ran ? result : undefined;
+}
+
+async function hashFileHandle(fileHandle, { signal } = {}) {
+  return hashFile(await fileHandle.getFile(), { signal });
 }
 
 // Writes a File to OPFS in fixed-size chunks. onChunk receives each chunk so the
@@ -50,6 +100,11 @@ export async function writeChunked(fileHandle, file, { onChunk, onProgress, sign
   }
 }
 
+async function copyFile(sourceHandle, targetHandle, { signal } = {}) {
+  const file = await sourceHandle.getFile();
+  await writeChunked(targetHandle, file, { signal });
+}
+
 export async function readBookFile(bookId, revision, name = 'audio.m4b') {
   const dir = await getPath(['books', bookId, revision]);
   const handle = await dir.getFileHandle(name);
@@ -65,53 +120,111 @@ export async function getRevisionMeta(bookId, revision) {
   }
 }
 
-export async function publishBook({ bookId, revision, audioFile, bookJson, meta, onChunk, onProgress, signal }) {
-  const root = await opfsRoot();
-  const tmpRoot = await subdir(root, 'tmp', true);
-  const tmpName = crypto.randomUUID();
-  const tmp = await subdir(tmpRoot, tmpName, true);
-  try {
-    const audioHandle = await tmp.getFileHandle('audio.m4b', { create: true });
-    await writeChunked(audioHandle, audioFile, { onChunk, onProgress, signal });
-    if (bookJson) await writeJson(tmp, 'book.json', bookJson);
-    await writeJson(tmp, 'complete.json', meta);
+export function chapterSignature(chapters) {
+  return (chapters || [])
+    .map((chapter) => [chapter.chapterId, chapter.title, chapter.startSec, chapter.endSec].join('|'))
+    .join('\n');
+}
 
-    const booksDir = await subdir(root, 'books', true);
-    const bookDir = await subdir(booksDir, bookId, true);
-    const existing = await bookDir.getDirectoryHandle(revision).catch(() => null);
-    if (existing) throw new Error(`Ревизія ${revision} вже імпортована`);
-    if (typeof tmp.move === 'function') {
-      await tmp.move(bookDir, revision);
-    } else {
-      await copyDir(tmp, await subdir(bookDir, revision, true));
-      await tmpRoot.removeEntry(tmpName, { recursive: true });
-    }
-    return { audioPath: `books/${bookId}/${revision}/audio.m4b` };
-  } catch (error) {
-    await tmpRoot.removeEntry(tmpName, { recursive: true }).catch(() => {});
-    throw error;
+// Identity is audio content AND the metadata that maps it to the listener:
+// same audio with different chapters is a different revision, not a duplicate.
+export function sameRevisionIdentity(existing, identity) {
+  if (!identity) return true;
+  return (existing.title || '') === (identity.title || '')
+    && (existing.author || '') === (identity.author || '')
+    && (existing.schema || '') === (identity.schema || '')
+    && (existing.revision || '') === (identity.revision || '')
+    && (existing.sourceMetadataSha256 || null) === (identity.sourceMetadataSha256 || null)
+    && Number(existing.durationSec || 0) === Number(identity.durationSec || 0)
+    && chapterSignature(existing.chapters) === chapterSignature(identity.chapters);
+}
+
+async function ensureSpace(bytes) {
+  if (!navigator.storage || !navigator.storage.estimate) return;
+  const estimate = await navigator.storage.estimate();
+  const free = (estimate.quota || 0) - (estimate.usage || 0);
+  if (estimate.quota && free < bytes * 1.1) {
+    throw new Error(`Недостатньо місця: потрібно ${Math.ceil((bytes * 1.1) / 1024 / 1024)} МБ, вільно ${Math.floor(free / 1024 / 1024)} МБ`);
   }
 }
 
-async function copyDir(source, target) {
-  for await (const [name, handle] of source.entries()) {
-    if (handle.kind === 'file') {
-      const file = await handle.getFile();
-      const targetHandle = await target.getFileHandle(name, { create: true });
-      const writable = await targetHandle.createWritable();
-      await writable.write(file);
-      await writable.close();
-    } else {
-      await copyDir(handle, await target.getDirectoryHandle(name, { create: true }));
+// Publishes one revision by streaming straight into its final directory.
+// complete.json is written last, so a crash leaves an incomplete directory that
+// is never shown and is removed by cleanupIncomplete() under the same lock.
+export async function publishBook({
+  bookId, revision, audioFile, bookJson, meta, identity,
+  trustedSha256, precomputedSha256, onChunk, onProgress, onPublished, onMeasure, signal
+}) {
+  return withLock(OPFS_LOCK, async () => {
+    let existing = await getRevisionMeta(bookId, revision);
+    if (existing) {
+      let existingSha = existing.sha256 || null;
+      if (!existingSha) {
+        // Legacy revision from BOOK-PWA.0: hash it once to decide identity.
+        const legacyAudio = await getPath(['books', bookId, revision]).then((dir) => dir.getFileHandle('audio.m4b')).catch(() => null);
+        if (legacyAudio) existingSha = await hashFileHandle(legacyAudio);
+      }
+      const sameAudio = existingSha && precomputedSha256 && existingSha === precomputedSha256;
+      if (sameAudio && sameRevisionIdentity(existing, identity)) {
+        if (!existing.sha256 && existingSha) {
+          existing = { ...existing, sha256: existingSha };
+          await writeJson(await getPath(['books', bookId, revision]), 'complete.json', existing);
+        }
+        const reused = { ...existing, reused: true };
+        if (onPublished) await onPublished(reused);
+        return reused;
+      }
+      throw new Error(`Ревизія ${revision} вже імпортована з іншим вмістом`);
     }
-  }
+
+    await ensureSpace(audioFile.size);
+    const bookDir = await getPath(['books', bookId], true);
+    const stale = await bookDir.getDirectoryHandle(revision).catch(() => null);
+    if (stale) await bookDir.removeEntry(revision, { recursive: true });
+    const revDir = await subdir(bookDir, revision, true);
+    const hash = globalThis.sha256.create();
+    try {
+      const audioHandle = await revDir.getFileHandle('audio.m4b', { create: true });
+      const writeStartedAt = performance.now();
+      await writeChunked(audioHandle, audioFile, {
+        onChunk: (chunk) => { hash.update(chunk); if (onChunk) onChunk(chunk); },
+        onProgress,
+        signal
+      });
+      reportMeasure(onMeasure, 'audioWriteMs', writeStartedAt);
+      if (bookJson) await writeJson(revDir, 'book.json', bookJson);
+
+      const written = await audioHandle.getFile();
+      if (written.size !== audioFile.size) throw new Error('Розмір записаного файлу не збігається з джерелом');
+      const writeSha = hash.hex();
+      if (precomputedSha256 && writeSha !== precomputedSha256) {
+        throw new Error('Файл змінився під час імпорту');
+      }
+      const readbackStartedAt = performance.now();
+      const readSha = await hashFileHandle(audioHandle, { signal });
+      reportMeasure(onMeasure, 'readbackHashMs', readbackStartedAt);
+      if (readSha !== writeSha) throw new Error('Контрольна сума не збігається після запису');
+      if (trustedSha256 && readSha !== trustedSha256) throw new Error('Контрольна сума не збігається з наданою Audiobook Maker');
+
+      const complete = { ...meta, sha256: readSha };
+      await writeJson(revDir, 'complete.json', complete);
+      if (onPublished) await onPublished(complete);
+      return complete;
+    } catch (error) {
+      await bookDir.removeEntry(revision, { recursive: true }).catch(() => {});
+      if (await isEmpty(bookDir).catch(() => false)) {
+        const books = await booksRoot().catch(() => null);
+        if (books) await books.removeEntry(bookId, { recursive: true }).catch(() => {});
+      }
+      throw error;
+    }
+  });
 }
 
 export async function listCompleteBooks() {
-  const root = await opfsRoot();
   let booksDir;
   try {
-    booksDir = await subdir(root, 'books');
+    booksDir = await booksRoot();
   } catch {
     return [];
   }
@@ -131,25 +244,152 @@ export async function listCompleteBooks() {
   return result;
 }
 
-export async function cleanupTmp() {
-  const root = await opfsRoot();
-  let tmpRoot;
+async function cleanupIncompleteUnlocked() {
+  let books;
   try {
-    tmpRoot = await subdir(root, 'tmp');
+    books = await booksRoot();
   } catch {
-    return;
+    books = null;
   }
-  for await (const [name] of tmpRoot.entries()) {
-    await tmpRoot.removeEntry(name, { recursive: true }).catch(() => {});
+  if (books) {
+    for await (const [bookId, bookHandle] of books.entries()) {
+      if (bookHandle.kind !== 'directory') continue;
+      let revisions = 0;
+      for await (const [revision, revHandle] of bookHandle.entries()) {
+        if (revHandle.kind !== 'directory') continue;
+        revisions += 1;
+        try {
+          await readJson(revHandle, 'complete.json');
+        } catch {
+          await bookHandle.removeEntry(revision, { recursive: true }).catch(() => {});
+          revisions -= 1;
+        }
+      }
+      if (revisions === 0) await books.removeEntry(bookId, { recursive: true }).catch(() => {});
+    }
+  }
+  const tmp = await tmpRoot().catch(() => null);
+  if (tmp) {
+    for await (const [name] of tmp.entries()) {
+      await tmp.removeEntry(name, { recursive: true }).catch(() => {});
+    }
   }
 }
 
-export async function removeBook(bookId, revision) {
-  const root = await opfsRoot();
-  const booksDir = await subdir(root, 'books');
-  const bookDir = await booksDir.getDirectoryHandle(bookId);
-  await bookDir.removeEntry(revision, { recursive: true });
-  const remaining = [];
-  for await (const [name] of bookDir.entries()) remaining.push(name);
-  if (remaining.length === 0) await booksDir.removeEntry(bookId, { recursive: true });
+// Startup repair keeps the OPFS snapshot and IndexedDB catalog in one lock
+// window. If another tab is publishing, it skips instead of reconciling a stale
+// snapshot or deleting the active target.
+export async function reconcileCatalog(reconcile) {
+  if (typeof reconcile !== 'function') throw new TypeError('reconcile має бути функцією');
+  return withLock(OPFS_LOCK, async () => {
+    const complete = await listCompleteBooks();
+    const result = await reconcile(complete);
+    await cleanupIncompleteUnlocked();
+    return result;
+  }, { ifAvailable: true });
+}
+
+// Standalone startup cleanup also skips while another window owns the lock.
+export async function cleanupIncomplete() {
+  return withLock(OPFS_LOCK, cleanupIncompleteUnlocked, { ifAvailable: true });
+}
+
+// BOOK-PWA.0 stored books directly under the origin OPFS root. Migrate them
+// once, copying file by file and writing complete.json last. A legacy revision
+// is deleted only after the copy was verified; conflicts stay untouched.
+export async function migrateLegacyRoot({ onStatus, signal } = {}) {
+  return withLock(OPFS_LOCK, async () => {
+    const root = await opfsRoot();
+    const legacyBooks = await root.getDirectoryHandle(LEGACY_ROOTS[0]).catch(() => null);
+    if (!legacyBooks) return { migrated: 0, conflicts: [] };
+    if (onStatus) onStatus('Міграція сховища…');
+    const books = await booksRoot(true);
+    let migrated = 0;
+    const conflicts = [];
+    for await (const [bookId, bookHandle] of legacyBooks.entries()) {
+      if (bookHandle.kind !== 'directory') continue;
+      for await (const [revision, revHandle] of bookHandle.entries()) {
+        if (revHandle.kind !== 'directory') continue;
+        let complete;
+        try {
+          complete = await readJson(revHandle, 'complete.json');
+        } catch {
+          continue; // incomplete legacy import: leave it, cleanup never touches legacy
+        }
+        try {
+          const existing = await getRevisionMeta(bookId, revision);
+          const legacyAudio = await revHandle.getFileHandle('audio.m4b').catch(() => null);
+          const expected = complete.sha256 || (legacyAudio ? await hashFileHandle(legacyAudio, { signal }) : null);
+          if (existing) {
+            if (existing.sha256 && expected && existing.sha256 === expected) {
+              await bookHandle.removeEntry(revision, { recursive: true });
+            } else {
+              conflicts.push(`${bookId}/${revision}`);
+            }
+            continue;
+          }
+          const targetBook = await subdir(books, bookId, true);
+          const stale = await targetBook.getDirectoryHandle(revision).catch(() => null);
+          if (stale) await targetBook.removeEntry(revision, { recursive: true });
+          const targetRev = await subdir(targetBook, revision, true);
+          try {
+            for await (const [name, handle] of revHandle.entries()) {
+              if (name === 'complete.json' || handle.kind !== 'file') continue;
+              await copyFile(handle, await targetRev.getFileHandle(name, { create: true }), { signal });
+            }
+            if (legacyAudio) {
+              const copied = await hashFileHandle(await targetRev.getFileHandle('audio.m4b'), { signal });
+              if (expected && copied !== expected) throw new Error('хеш не збігається після копіювання');
+            }
+            await writeJson(targetRev, 'complete.json', { ...complete, sha256: expected || complete.sha256 });
+            await bookHandle.removeEntry(revision, { recursive: true });
+            migrated += 1;
+          } catch (error) {
+            await targetBook.removeEntry(revision, { recursive: true }).catch(() => {});
+            conflicts.push(`${bookId}/${revision}: ${error.message}`);
+          }
+        } catch (error) {
+          conflicts.push(`${bookId}/${revision}: ${error.message}`);
+        }
+      }
+      if (await isEmpty(bookHandle)) await legacyBooks.removeEntry(bookId, { recursive: true }).catch(() => {});
+    }
+    if (await isEmpty(legacyBooks)) await root.removeEntry(LEGACY_ROOTS[0]).catch(() => {});
+    // Legacy tmp is intentionally left alone: an old-version window may still
+    // be writing to it and has no Web Lock to coordinate with.
+    return { migrated, conflicts };
+  }, { ifAvailable: true });
+}
+
+async function removeBookDirectories(bookId, revisions, onRemoved) {
+  return withLock(OPFS_LOCK, async () => {
+    const books = await booksRoot();
+    const bookDir = await books.getDirectoryHandle(bookId).catch(() => null);
+    const removed = [];
+    if (bookDir) {
+      const wanted = revisions ? new Set(revisions) : null;
+      for await (const [name, handle] of bookDir.entries()) {
+        if (handle.kind !== 'directory' || (wanted && !wanted.has(name))) continue;
+        await bookDir.removeEntry(name, { recursive: true });
+        removed.push(name);
+      }
+    }
+    const remaining = [];
+    if (bookDir) {
+      for await (const [name, handle] of bookDir.entries()) {
+        if (handle.kind === 'directory') remaining.push(name);
+      }
+      if (await isEmpty(bookDir)) await books.removeEntry(bookId, { recursive: true }).catch(() => {});
+    }
+    if (onRemoved) await onRemoved({ removed, remaining });
+    return remaining;
+  });
+}
+
+export async function removeBook(bookId, revision, { onRemoved } = {}) {
+  return removeBookDirectories(bookId, [revision], onRemoved);
+}
+
+export async function removeAllBookRevisions(bookId, { onRemoved } = {}) {
+  return removeBookDirectories(bookId, null, onRemoved);
 }
